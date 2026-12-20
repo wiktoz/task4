@@ -1,0 +1,218 @@
+name: Security Scan
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: myapp:${{ github.sha }}
+  TRIVY_VERSION: v0.70.0
+  SEMGREP_IMAGE: semgrep/semgrep:1.190.0
+  CAN_UPLOAD_SARIF: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+jobs:
+  trivy-image:
+    name: Trivy - container image (SCA)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build Docker image
+        run: docker build -t "$IMAGE" .
+
+      - name: Trivy scan - full report (JSON)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.IMAGE }}
+          vuln-type: os,library
+          format: json
+          output: trivy-image.json
+          hide-progress: true
+
+      - name: Trivy scan - SARIF
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          image-ref: ${{ env.IMAGE }}
+          vuln-type: os,library
+          format: sarif
+          output: trivy-image.sarif
+          hide-progress: true
+
+      - name: Write job summary
+        run: |
+          {
+            echo "## Trivy - podatności w obrazie \`$IMAGE\`"
+            echo
+            echo "| Target | Typ | CRITICAL | HIGH | MEDIUM | LOW | UNKNOWN | z dostępną poprawką |"
+            echo "|---|---|---:|---:|---:|---:|---:|---:|"
+            jq -r '.Results[]? | (.Vulnerabilities // []) as $v
+              | def n(s): [$v[] | select(.Severity == s)] | length;
+              "| \(.Target) | \(.Type) | \(n("CRITICAL")) | \(n("HIGH")) | \(n("MEDIUM")) | \(n("LOW")) | \(n("UNKNOWN")) | \([$v[] | select((.FixedVersion // "") != "")] | length) |"' trivy-image.json
+            echo
+            echo "### Podatności CRITICAL (pierwsze 20)"
+            echo
+            echo "| CVE | Pakiet | Wersja | Poprawiona w | Opis |"
+            echo "|---|---|---|---|---|"
+            jq -r '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")]
+              | unique_by(.VulnerabilityID + .PkgName) | .[:20][]
+              | "| [\(.VulnerabilityID)](\(.PrimaryURL // "")) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "-") | \((.Title // "") | gsub("\\|"; "/")) |"' trivy-image.json
+            echo
+            echo "Pełny raport: artefakt **trivy-image-report** oraz zakładka *Security -> Code scanning*."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: ${{ !cancelled() && env.CAN_UPLOAD_SARIF == 'true' && hashFiles('trivy-image.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Upload reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-image-report
+          path: |
+            trivy-image.json
+            trivy-image.sarif
+          if-no-files-found: warn
+
+      - name: Security gate - fail on fixable HIGH/CRITICAL
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          image-ref: ${{ env.IMAGE }}
+          vuln-type: os,library
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          hide-progress: true
+
+
+  trivy-repo:
+    name: Trivy - repository (misconfig + secrets)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      TRIVY_OFFLINE_SCAN: 'true'
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trivy scan - table (log)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: fs
+          scan-ref: .
+          scanners: misconfig,secret
+          skip-dirs: .cache
+          format: table
+          hide-progress: true
+
+      - name: Trivy scan - SARIF
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          scan-type: fs
+          scan-ref: .
+          scanners: misconfig,secret
+          skip-dirs: .cache
+          format: sarif
+          output: trivy-repo.sarif
+          hide-progress: true
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: ${{ !cancelled() && env.CAN_UPLOAD_SARIF == 'true' && hashFiles('trivy-repo.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy-repo.sarif
+          category: trivy-repo
+
+      - name: Upload report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-repo-report
+          path: trivy-repo.sarif
+          if-no-files-found: warn
+
+  semgrep:
+    name: Semgrep - SAST
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Semgrep SAST
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "$SEMGREP_IMAGE" \
+            semgrep scan \
+              --config p/security-audit \
+              --config p/java \
+              --config p/owasp-top-ten \
+              --config p/dockerfile \
+              --config p/secrets \
+              --exclude src/main/resources/static/vendors \
+              --metrics=off \
+              --error \
+              --sarif-output=semgrep.sarif \
+              --json-output=semgrep.json
+
+      - name: Write job summary
+        if: ${{ !cancelled() && hashFiles('semgrep.json') != '' }}
+        run: |
+          {
+            echo "## Semgrep - wyniki SAST"
+            echo
+            echo "Znaleziska: **$(jq '.results | length' semgrep.json)**"
+            echo
+            echo "| Plik | Linia | Reguła | Ważność | Opis |"
+            echo "|---|---:|---|---|---|"
+            jq -r '.results[] | "| \(.path) | \(.start.line) | \(.check_id) | \(.extra.severity) | \(.extra.message | gsub("\\s+"; " ") | gsub("\\|"; "/") | .[:200]) |"' semgrep.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: ${{ !cancelled() && env.CAN_UPLOAD_SARIF == 'true' && hashFiles('semgrep.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - name: Upload reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep-report
+          path: |
+            semgrep.json
+            semgrep.sarif
+          if-no-files-found: warn
